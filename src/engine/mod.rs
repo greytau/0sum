@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use keys::Secrets;
-use log::{now, Body, Entry, Genesis, Hex, Hex32, Register, Seat, Session, VERSION};
+use log::{Body, Entry, Genesis, Hex, Hex32, Register, Seat, Session, VERSION};
 
 pub struct SessionInfo {
     pub session_id: String,
@@ -180,9 +180,12 @@ pub fn resolve_format<G: Game>(p: &FormatPrefs) -> Result<Format, String> {
     })
 }
 
+/// Everything a seat's run brings from outside: its secrets, its entropy, and
+/// the clock (unix seconds, stamped as each appended entry's `ts`).
 pub struct Ctx {
     pub secrets: Secrets,
     pub rng: StdRng,
+    pub now: u64,
 }
 
 pub struct Table<G: Game> {
@@ -316,6 +319,7 @@ pub fn new_session<G: Game>(
     rules: &G::Rules,
     names: &[String],
     nonce: [u8; 16],
+    ts: u64,
 ) -> Result<Session, String> {
     check_roster(names, G::seats())?;
     let genesis = Genesis {
@@ -335,7 +339,7 @@ pub fn new_session<G: Game>(
     Ok(Session {
         version: VERSION,
         session_id: sid.to_string(),
-        log: vec![Entry::genesis(now(), genesis)],
+        log: vec![Entry::genesis(ts, genesis)],
     })
 }
 
@@ -534,6 +538,7 @@ pub fn append_register<G: Game>(
     t: &mut Table<G>,
     seat: usize,
     sk: &SigningKey,
+    ts: u64,
 ) -> Result<(), String> {
     let key = sk.verifying_key();
     if t.keys[seat].is_some() {
@@ -547,7 +552,7 @@ pub fn append_register<G: Game>(
         pubkey: Hex(key.to_bytes()),
     });
     let seq = s.log.len() as u64;
-    let e = Entry::signed(seq, now(), &t.seats[seat], t.head, body, sk);
+    let e = Entry::signed(seq, ts, &t.seats[seat], t.head, body, sk);
     t.head = e.hash;
     s.log.push(e);
     t.keys[seat] = Some(key);
@@ -563,6 +568,7 @@ pub fn append<G: Game>(
     author: usize,
     ev: G::Event,
     sk: &SigningKey,
+    ts: u64,
 ) -> Result<(), String> {
     debug_assert_eq!(t.keys[author], Some(sk.verifying_key()));
     let mut next = t.state.clone();
@@ -570,7 +576,7 @@ pub fn append<G: Game>(
     let recap = G::recap(&t.state, &ev, &t.names).map(|w| (w, G::moment(&t.state)));
     let body = Body::Game(serde_json::to_value(&ev).map_err(|e| format!("serialize event: {e}"))?);
     let seq = s.log.len() as u64;
-    let e = Entry::signed(seq, now(), &t.seats[author], t.head, body, sk);
+    let e = Entry::signed(seq, ts, &t.seats[author], t.head, body, sk);
     t.head = e.hash;
     s.log.push(e);
     t.state = next;
@@ -597,11 +603,12 @@ fn push_step<G: Game>(
     t: &mut Table<G>,
     me: usize,
     ev: G::Event,
+    ctx: &Ctx,
     sk: &SigningKey,
     steps: &mut Vec<Step<G>>,
 ) -> Result<(), String> {
     let before = t.state.clone();
-    append(s, t, me, ev.clone(), sk)?;
+    append(s, t, me, ev.clone(), sk, ctx.now)?;
     steps.push(Step {
         author: me,
         event: ev,
@@ -611,6 +618,10 @@ fn push_step<G: Game>(
     Ok(())
 }
 
+/// Duties one seat may owe back to back. Real games owe a handful; a `duty`
+/// that never settles would otherwise loop forever.
+pub const MAX_DUTIES: usize = 64;
+
 fn run_duties<G: Game>(
     s: &mut Session,
     t: &mut Table<G>,
@@ -619,10 +630,20 @@ fn run_duties<G: Game>(
     sk: &SigningKey,
     steps: &mut Vec<Step<G>>,
 ) -> Result<(), String> {
-    while let Some(ev) = G::duty(&t.state, me, ctx) {
-        push_step(s, t, me, ev, sk, steps)?;
+    for _ in 0..MAX_DUTIES {
+        let Some(ev) = G::duty(&t.state, me, ctx) else {
+            return Ok(());
+        };
+        push_step(s, t, me, ev, ctx, sk, steps)?;
     }
-    Ok(())
+    match G::duty(&t.state, me, ctx) {
+        None => Ok(()),
+        Some(_) => Err(format!(
+            "{} still owes a duty after {MAX_DUTIES} in a row; refusing to append more (a bug in {})",
+            t.names[me],
+            G::ID
+        )),
+    }
 }
 
 /// Issue #8's seam, generalized. No I/O, no printing, no entropy of its own.
@@ -645,7 +666,7 @@ pub fn apply_chain<G: Game>(
             }
             G::may_move(&t.state, me, &t.names)?;
             for ev in G::plan(&t.state, me, mv, ctx)? {
-                push_step(s, t, me, ev, sk, &mut steps)?;
+                push_step(s, t, me, ev, ctx, sk, &mut steps)?;
             }
             run_duties(s, t, me, ctx, sk, &mut steps)?;
         }
@@ -660,6 +681,9 @@ pub(crate) mod testkit {
     use super::*;
     use keys::Password;
     use rand::SeedableRng;
+
+    /// The fixed clock tests hand the engine.
+    pub const NOW: u64 = 1_700_000_000;
 
     pub const PASSWORDS: [&str; 3] = [
         "TEST01-AAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -679,6 +703,7 @@ pub(crate) mod testkit {
             ctx: Ctx {
                 secrets,
                 rng: StdRng::seed_from_u64(seat as u64),
+                now: NOW,
             },
         }
     }
@@ -686,11 +711,11 @@ pub(crate) mod testkit {
     /// An in-memory TEST01 session with every seat registered.
     pub fn seated<G: Game>(rules: &G::Rules, names: &[&str]) -> (Session, Table<G>, Vec<Player>) {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        let mut s = new_session::<G>("TEST01", rules, &names, [0; 16]).unwrap();
+        let mut s = new_session::<G>("TEST01", rules, &names, [0; 16], NOW).unwrap();
         let mut t = replay::<G>(&s).unwrap();
         let players: Vec<Player> = (0..names.len()).map(player).collect();
         for (seat, p) in players.iter().enumerate() {
-            append_register(&mut s, &mut t, seat, &p.sk).unwrap();
+            append_register(&mut s, &mut t, seat, &p.sk, NOW).unwrap();
         }
         (s, t, players)
     }
@@ -698,7 +723,7 @@ pub(crate) mod testkit {
 
 #[cfg(test)]
 mod tests {
-    use super::testkit::{player, seated};
+    use super::testkit::{player, seated, NOW};
     use super::*;
     use crate::farkle::ruleset::RuleSet;
     use crate::farkle::tests::{best_keep, roll_with, seed_where};
@@ -1026,7 +1051,7 @@ mod tests {
 
         let (mut s, mut t, _) = seated::<Farkle>(&RuleSet::kcd(), &["Alice", "Bob"]);
         assert_eq!(
-            append_register(&mut s, &mut t, 1, &player(2).sk).unwrap_err(),
+            append_register(&mut s, &mut t, 1, &player(2).sk, NOW).unwrap_err(),
             "`Bob` has already registered"
         );
         assert_eq!(s.log.len(), 3);
@@ -1125,5 +1150,111 @@ mod tests {
             .contains("names must differ ignoring case"));
         assert!(check(&names(&["Alice"])).is_err());
         assert!(check(&names(&["Alice", " "])).is_err());
+    }
+
+    /// A game whose seats owe a duty until the count reaches the ruleset, a
+    /// number; `runaway` = never.
+    struct Runaway;
+
+    impl Game for Runaway {
+        const ID: &'static str = "runaway";
+        const DEFAULT_RULESET: &'static str = "runaway";
+        type Rules = String;
+        type State = (Option<u64>, u64);
+        type Move = ();
+        type Event = u64;
+
+        fn ruleset(name: &str) -> Result<String, String> {
+            Ok(name.into())
+        }
+        fn rules_name(rules: &String) -> &str {
+            rules
+        }
+        fn describe(_: &String) -> String {
+            "Runaway".into()
+        }
+        fn initial(rules: String, _: &SessionInfo) -> Self::State {
+            (rules.parse().ok(), 0)
+        }
+        fn parse_moves(_: &[String]) -> Result<Vec<()>, String> {
+            Ok(Vec::new())
+        }
+        fn fold(st: &mut Self::State, _: usize, ev: &u64) -> Result<(), String> {
+            if *ev != st.1 {
+                return Err("out of order".into());
+            }
+            st.1 += 1;
+            Ok(())
+        }
+        fn plan(_: &Self::State, _: usize, _: &(), _: &mut Ctx) -> Result<Vec<u64>, String> {
+            Ok(Vec::new())
+        }
+        fn duty(st: &Self::State, _: usize, _: &Ctx) -> Option<u64> {
+            (st.0 != Some(st.1)).then_some(st.1)
+        }
+        fn to_move(_: &Self::State) -> Option<usize> {
+            None
+        }
+        fn winner(_: &Self::State) -> Option<usize> {
+            None
+        }
+        fn narrate(
+            _: &Self::State,
+            _: usize,
+            _: &u64,
+            _: &Self::State,
+            _: &[String],
+        ) -> Vec<String> {
+            Vec::new()
+        }
+        fn render(_: &Self::State, _: &[String], _: Option<usize>, _: Option<&Ctx>) -> String {
+            String::new()
+        }
+        fn recap(_: &Self::State, _: &u64, _: &[String]) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_runaway_duty_stops_at_the_cap_and_says_so() {
+        let (mut s, mut t, mut players) = seated::<Runaway>(&"runaway".into(), &["Alice", "Bob"]);
+        let p = &mut players[0];
+        let c = apply_chain(&mut s, &mut t, 0, &[], &mut p.ctx, &p.sk);
+        assert_eq!(
+            c.failure.as_deref(),
+            Some("Alice still owes a duty after 64 in a row; refusing to append more (a bug in runaway)")
+        );
+        assert_eq!(c.steps.len(), MAX_DUTIES);
+        assert_eq!(s.log.len(), 3 + MAX_DUTIES);
+        assert_eq!(replay::<Runaway>(&s).unwrap().state.1, MAX_DUTIES as u64);
+    }
+
+    #[test]
+    fn duties_that_settle_at_the_cap_are_fine() {
+        let (mut s, mut t, mut players) =
+            seated::<Runaway>(&MAX_DUTIES.to_string(), &["Alice", "Bob"]);
+        let p = &mut players[0];
+        let c = apply_chain(&mut s, &mut t, 0, &[], &mut p.ctx, &p.sk);
+        assert_eq!(c.failure, None);
+        assert_eq!(c.steps.len(), MAX_DUTIES);
+    }
+
+    #[test]
+    fn entries_carry_the_clock_they_are_handed() {
+        let names = ["Alice".to_string(), "Bob".to_string()];
+        let mut s = new_session::<Runaway>("TEST01", &"2".into(), &names, [0; 16], 11).unwrap();
+        let mut t = replay::<Runaway>(&s).unwrap();
+        let mut players = [player(0), player(1)];
+        append_register(&mut s, &mut t, 0, &players[0].sk, 22).unwrap();
+        append_register(&mut s, &mut t, 1, &players[1].sk, 33).unwrap();
+        let p = &mut players[0];
+        p.ctx.now = 44;
+        assert_eq!(
+            apply_chain(&mut s, &mut t, 0, &[], &mut p.ctx, &p.sk).failure,
+            None
+        );
+        let ts: Vec<u64> = s.log.iter().map(|e| e.ts).collect();
+        assert_eq!(ts, [11, 22, 33, 44, 44]);
+        replay::<Runaway>(&s).unwrap();
     }
 }

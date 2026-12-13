@@ -60,6 +60,27 @@ impl Sandbox {
         child.wait_with_output().unwrap()
     }
 
+    /// As `run`, but stdout is a pipe whose reader is already gone, so every
+    /// write fails with EPIPE (`0sum play | head` once head has exited).
+    fn run_into_closed_pipe(&self, args: &[&str], password: Option<&str>) -> Output {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_0sum"));
+        cmd.args(args)
+            .env("XDG_CONFIG_HOME", &self.0)
+            .env("HOME", &self.0)
+            .env_remove("ZEROSUM_PASSWORD")
+            .env_remove("ZEROSUM_FORMAT")
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(Stdio::piped());
+        if let Some(pw) = password {
+            cmd.env("ZEROSUM_PASSWORD", pw);
+        }
+        cmd.output().unwrap()
+    }
+
     fn sessions(&self) -> Vec<String> {
         fs::read_dir(self.root().join("sessions"))
             .map(|d| {
@@ -1335,4 +1356,31 @@ fn a_ledger_seat_sees_the_opponents_name_only_in_headers() {
     for (source, n) in sources {
         assert!(n > 0, "no {source} line:\n{seen}");
     }
+}
+
+/// #13: a reader that closes early (`| head`) isn't a panic. The run still
+/// does its work, saves, and exits 0.
+#[test]
+fn a_closed_stdout_pipe_exits_zero_and_still_saves() {
+    let sb = Sandbox::new();
+    let o = sb.run(&["new", "farkle"], "2\nAlice\nBob\n", None);
+    let sid = after(&out(&o), "SESSION ID:").to_string();
+    let o = sb.run(&["register", &sid, "Alice"], "", None);
+    let alice = after(&out(&o), "PASSWORD (keep secret):").to_string();
+    let o = sb.run_into_closed_pipe(&["register", &sid, "Bob"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(err(&o), "");
+
+    for args in [&["play", "roll"][..], &["play"]] {
+        let o = sb.run_into_closed_pipe(args, Some(&alice));
+        assert!(o.status.success(), "{args:?}: {}", err(&o));
+        assert_eq!(err(&o), "", "{args:?}");
+    }
+    let o = sb.run_into_closed_pipe(&["verify", &sid], None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(err(&o), "");
+
+    let o = sb.run(&["verify", &sid], "", None);
+    assert!(out(&o).contains("Alice rolled: "), "{}", out(&o));
+    assert!(out(&o).contains("OK  4 entries"), "{}", out(&o));
 }

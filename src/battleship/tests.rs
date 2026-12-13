@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::log::{Body, Entry, Session};
-use crate::engine::testkit::{player, seated, Player, PASSWORDS};
+use crate::engine::testkit::{player, seated, Player, NOW, PASSWORDS};
 use crate::engine::{
     append, apply_chain, new_session, replay, replay_narrated, resolve_format, Chain, FormatPrefs,
     Table,
@@ -91,7 +91,7 @@ fn seat(i: usize) -> &'static str {
 /// Fold first, then sign and push (the engine's own `append`).
 fn put(g: &mut Seated, seat: usize, ev: Event) -> Result<(), String> {
     let (s, t, players) = g;
-    append(s, t, seat, ev, &players[seat].sk)
+    append(s, t, seat, ev, &players[seat].sk, NOW)
 }
 
 /// A validly signed entry pushed without folding it.
@@ -794,7 +794,7 @@ fn setup_entries_are_checked_in_shape_and_order() {
 fn battleship_is_exactly_two_players() {
     let three: Vec<String> = ["Alice", "Bob", "Carol"].map(String::from).to_vec();
     assert_eq!(
-        new_session::<Battleship>("TEST01", &RuleSet::classic(), &three, [0; 16]).unwrap_err(),
+        new_session::<Battleship>("TEST01", &RuleSet::classic(), &three, [0; 16], NOW).unwrap_err(),
         "need exactly 2 players"
     );
     let mut s = game(RuleSet::classic()).0;
@@ -1883,7 +1883,8 @@ fn a_fleet_replayed_from_another_session_never_answers() {
         "TEST02-BBBBBBBBBBBBBBBBBBBBBBBBBB",
     ];
     let names = vec!["Alice".to_string(), "Bob".to_string()];
-    let mut s = new_session::<Battleship>("TEST02", &RuleSet::classic(), &names, [0; 16]).unwrap();
+    let mut s =
+        new_session::<Battleship>("TEST02", &RuleSet::classic(), &names, [0; 16], NOW).unwrap();
     let mut t = replay::<Battleship>(&s).unwrap();
     let players: Vec<Player> = TEST02
         .iter()
@@ -1895,12 +1896,13 @@ fn a_fleet_replayed_from_another_session_never_answers() {
                 ctx: Ctx {
                     secrets,
                     rng: StdRng::seed_from_u64(i as u64),
+                    now: NOW,
                 },
             }
         })
         .collect();
     for (i, p) in players.iter().enumerate() {
-        crate::engine::append_register(&mut s, &mut t, i, &p.sk).unwrap();
+        crate::engine::append_register(&mut s, &mut t, i, &p.sk, NOW).unwrap();
     }
     let mut g: Seated = (s, t, players);
     ok(&mut g, 0, &format!("{ALICE} ready"));
