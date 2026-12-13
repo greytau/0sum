@@ -65,6 +65,17 @@ impl Sandbox {
     fn run_into_closed_pipe(&self, args: &[&str], password: Option<&str>) -> Output {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
+        self.run_to(args, password, writer.into(), Stdio::piped())
+    }
+
+    /// `run` with stdout and stderr wired to the given ends; stdin is empty.
+    fn run_to(
+        &self,
+        args: &[&str],
+        password: Option<&str>,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_0sum"));
         cmd.args(args)
             .env("XDG_CONFIG_HOME", &self.0)
@@ -73,8 +84,8 @@ impl Sandbox {
             .env_remove("ZEROSUM_FORMAT")
             .env_remove("NO_COLOR")
             .stdin(Stdio::null())
-            .stdout(writer)
-            .stderr(Stdio::piped());
+            .stdout(stdout)
+            .stderr(stderr);
         if let Some(pw) = password {
             cmd.env("ZEROSUM_PASSWORD", pw);
         }
@@ -1383,4 +1394,44 @@ fn a_closed_stdout_pipe_exits_zero_and_still_saves() {
     let o = sb.run(&["verify", &sid], "", None);
     assert!(out(&o).contains("Alice rolled: "), "{}", out(&o));
     assert!(out(&o).contains("OK  4 entries"), "{}", out(&o));
+}
+
+/// A stdout failure that isn't a closed pipe (a full disk) is reported and
+/// fails the run, even when the command itself succeeded.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_stdout_fails_the_run() {
+    let Ok(full) = fs::File::options().write(true).open("/dev/full") else {
+        return;
+    };
+    let sb = Sandbox::new();
+    let o = sb.run(&["new", "farkle"], "2\nAlice\nBob\n", None);
+    let sid = after(&out(&o), "SESSION ID:").to_string();
+    let o = sb.run_to(&["verify", &sid], None, full.into(), Stdio::piped());
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert_eq!(
+        err(&o),
+        "error: writing stdout: No space left on device (os error 28)\n"
+    );
+}
+
+/// `zs play bogus 2>&1 | head`: the error lands on a closed pipe too. The run
+/// still fails with 1, not a panic's 101.
+#[test]
+fn a_closed_stderr_pipe_is_not_a_panic() {
+    let sb = Sandbox::new();
+    let o = sb.run(&["new", "farkle"], "2\nAlice\nBob\n", None);
+    let sid = after(&out(&o), "SESSION ID:").to_string();
+    let o = sb.run(&["register", &sid, "Alice"], "", None);
+    let alice = after(&out(&o), "PASSWORD (keep secret):").to_string();
+    sb.run(&["register", &sid, "Bob"], "", None);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let o = sb.run_to(
+        &["play", "bogus"],
+        Some(&alice),
+        writer.try_clone().unwrap().into(),
+        writer.into(),
+    );
+    assert_eq!(o.status.code(), Some(1));
 }

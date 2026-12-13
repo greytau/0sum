@@ -36,6 +36,14 @@ macro_rules! say {
     };
 }
 
+/// `writeln!` to stderr, ignoring failure: a closed stderr (`2>&1 | head`)
+/// mustn't panic either, and there's nowhere left to report it.
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        drop(writeln!(io::stderr(), $($arg)*))
+    };
+}
+
 static STDOUT_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// A closed pipe (`0sum play | head`) isn't an error: the run finishes what it
@@ -44,7 +52,7 @@ static STDOUT_FAILED: AtomicBool = AtomicBool::new(false);
 fn out(written: io::Result<()>) {
     if let Err(e) = written {
         if e.kind() != io::ErrorKind::BrokenPipe && !STDOUT_FAILED.swap(true, Ordering::Relaxed) {
-            eprintln!("error: writing stdout: {e}");
+            warn!("error: writing stdout: {e}");
         }
     }
 }
@@ -149,7 +157,7 @@ fn main() {
     let cli = Cli::parse();
     let store = Store::from_env();
     if let Some(w) = store.legacy_index_warning() {
-        eprintln!("{w}");
+        warn!("{w}");
     }
     let shell = Shell::read();
     let result = store.prepare().and_then(|()| match cli.command {
@@ -164,7 +172,10 @@ fn main() {
         Command::Verify { session_id } => cmd_verify(&store, &session_id),
     });
     if let Err(e) = result {
-        eprintln!("error: {e}");
+        warn!("error: {e}");
+        std::process::exit(1);
+    }
+    if STDOUT_FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
     }
 }
