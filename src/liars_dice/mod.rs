@@ -710,7 +710,7 @@ fn your_dice(st: &State, me: usize, ctx: &Ctx, names: &[String]) -> String {
 mod tests {
     use super::*;
     use crate::engine::log::{Body, Entry, Session};
-    use crate::engine::testkit::{player, seated, Player};
+    use crate::engine::testkit::{player, seated, Player, NOW};
     use crate::engine::{apply_chain, replay, Broken, Chain, Table};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -1012,7 +1012,7 @@ mod tests {
                 round: 1,
                 n: Hex([7; 32]),
             };
-            crate::engine::append(s, t, 1, ev, &players[1].sk).unwrap(); // 6: chosen, not derived
+            crate::engine::append(s, t, 1, ev, &players[1].sk, NOW).unwrap(); // 6: chosen, not derived
         }
         assert_eq!(go(&mut g, 0, &[Move::Bid(2, 6)]).failure, None);
         let c = go(&mut g, 1, &[Move::Liar]);

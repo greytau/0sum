@@ -10,6 +10,8 @@ mod storage;
 
 use std::io::{self, IsTerminal, Write};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use rand::rngs::{OsRng, StdRng};
@@ -26,6 +28,42 @@ use engine::{
 use farkle::Farkle;
 use liars_dice::LiarsDice;
 use storage::{LoadError, Store};
+
+/// `writeln!` to a locked stdout, through [`out`].
+macro_rules! say {
+    ($($arg:tt)*) => {
+        out(writeln!(io::stdout().lock(), $($arg)*))
+    };
+}
+
+/// `writeln!` to stderr, ignoring failure: a closed stderr (`2>&1 | head`)
+/// mustn't panic either, and there's nowhere left to report it.
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        drop(writeln!(io::stderr(), $($arg)*))
+    };
+}
+
+static STDOUT_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// A closed pipe (`0sum play | head`) isn't an error: the run finishes what it
+/// was doing (a save, a mark) without printing, and exits 0. Any other write
+/// failure is reported once and makes the run exit 1, also only at the end.
+fn out(written: io::Result<()>) {
+    if let Err(e) = written {
+        if e.kind() != io::ErrorKind::BrokenPipe && !STDOUT_FAILED.swap(true, Ordering::Relaxed) {
+            warn!("error: writing stdout: {e}");
+        }
+    }
+}
+
+/// The clock the engine is handed: it never reads one itself.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Parser)]
 #[command(
@@ -119,7 +157,7 @@ fn main() {
     let cli = Cli::parse();
     let store = Store::from_env();
     if let Some(w) = store.legacy_index_warning() {
-        eprintln!("{w}");
+        warn!("{w}");
     }
     let shell = Shell::read();
     let result = store.prepare().and_then(|()| match cli.command {
@@ -134,7 +172,10 @@ fn main() {
         Command::Verify { session_id } => cmd_verify(&store, &session_id),
     });
     if let Err(e) = result {
-        eprintln!("error: {e}");
+        warn!("error: {e}");
+        std::process::exit(1);
+    }
+    if STDOUT_FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
     }
 }
@@ -251,7 +292,7 @@ fn cmd_verify(store: &Store, sid: &str) -> Result<(), String> {
 }
 
 fn fail_verify(line: &str) -> ! {
-    println!("{line}");
+    say!("{line}");
     std::process::exit(1)
 }
 
@@ -259,6 +300,7 @@ fn ctx_for(pw: &Password) -> Ctx {
     Ctx {
         secrets: Secrets::from_password(pw),
         rng: StdRng::from_entropy(),
+        now: now(),
     }
 }
 
@@ -268,7 +310,7 @@ fn print_steps<G: Game>(chain: &Chain<G>, names: &[String], quiet: bool) -> Vec<
     for step in &chain.steps {
         for line in G::narrate(&step.before, step.author, &step.event, &step.after, names) {
             if !quiet {
-                println!("{line}");
+                say!("{line}");
             }
             said.push(line);
         }
@@ -310,15 +352,15 @@ fn print_status<G: Game>(
         Some((top, rest)) if top.lines().all(|l| said.iter().any(|s| s == l)) => rest,
         _ => &view,
     };
-    println!();
-    println!("{view}");
+    say!();
+    say!("{view}");
 }
 
 /// A4: on every password-holding run, so a human notices a vanished move.
 fn print_whereabouts<G: Game>(s: &Session, t: &Table<G>, me: usize) {
-    println!();
-    println!("{}", t.recap_line(me));
-    println!("{}", head_line(s));
+    say!();
+    say!("{}", t.recap_line(me));
+    say!("{}", head_line(s));
 }
 
 /// A4's check: after replay, under the lock, before any duty. `play` then
@@ -376,7 +418,7 @@ impl<G: Game> Driver for Engine<G> {
         let count = if seats.start() == seats.end() {
             let title = G::describe(&rules);
             let title = title.split(',').next().unwrap_or(G::ID);
-            println!("{title} is a {}-player game.", seats.start());
+            say!("{title} is a {}-player game.", seats.start());
             *seats.start()
         } else {
             let count = prompt_usize("How many players? [2]: ", 2)?;
@@ -397,19 +439,19 @@ impl<G: Game> Driver for Engine<G> {
             let mut nonce = [0u8; 16];
             OsRng.fill_bytes(&mut nonce);
             let sid = keys::random_crockford(keys::SID_LEN);
-            let s = new_session::<G>(&sid, &rules, &names, nonce).map_err(|e| escape(&e))?;
+            let s = new_session::<G>(&sid, &rules, &names, nonce, now()).map_err(|e| escape(&e))?;
             if store.create(&s)? {
                 break s;
             }
         };
         let sid = &s.session_id;
-        println!();
-        println!("Created {}", G::describe(&rules));
-        println!("  SESSION ID:  {sid}");
-        println!();
-        println!("Each player claims their seat to get a password:");
+        say!();
+        say!("Created {}", G::describe(&rules));
+        say!("  SESSION ID:  {sid}");
+        say!();
+        say!("Each player claims their seat to get a password:");
         for n in &names {
-            println!("  0sum register {sid} {}", shell_quote(n));
+            say!("  0sum register {sid} {}", shell_quote(n));
         }
         Ok(())
     }
@@ -442,7 +484,7 @@ impl<G: Game> Driver for Engine<G> {
                 t.seats[seat], t.names[seat]
             ));
         }
-        append_register(&mut s, &mut t, seat, &sk)?;
+        append_register(&mut s, &mut t, seat, &sk, ctx.now)?;
         let chain = if t.started() {
             apply_chain(&mut s, &mut t, seat, &[], &mut ctx, &sk)
         } else {
@@ -454,28 +496,28 @@ impl<G: Game> Driver for Engine<G> {
         store.save(&s)?;
         let marked = write_mark(store, &s, &t, seat, &sk);
 
-        println!();
-        println!(
+        say!();
+        say!(
             "Registered {} in session {}, signing over: {}; seats: {}.",
             t.names[seat],
             t.session_id,
             G::describe(&t.rules),
             t.names.join(", ")
         );
-        println!("  PASSWORD (keep secret):  {}", pw.expose());
-        println!();
-        println!(
+        say!("  PASSWORD (keep secret):  {}", pw.expose());
+        say!();
+        say!(
             "Load it into this terminal: run this, paste the password at the silent prompt, Enter."
         );
-        println!("  {}", load_hint(prefs.flag.map(|_| format.id)));
-        println!("Then play with `zs play …` (plain `zs play` shows the table).");
-        println!();
+        say!("  {}", load_hint(prefs.flag.map(|_| format.id)));
+        say!("Then play with `zs play …` (plain `zs play` shows the table).");
+        say!();
         let said = print_steps(&chain, &t.names, format.id == "ledger");
         if t.started() {
-            println!("All players in.");
+            say!("All players in.");
             print_status(&t, seat, &ctx, &said, format, header.as_deref());
         } else {
-            println!("Waiting on: {}", t.unregistered().join(", "));
+            say!("Waiting on: {}", t.unregistered().join(", "));
         }
         print_whereabouts(&s, &t, seat);
         marked?;
@@ -510,7 +552,7 @@ impl<G: Game> Driver for Engine<G> {
         }
         if let Some(line) = G::game_over(&t.state, &t.names) {
             if format.id != "ledger" {
-                println!("{line}");
+                say!("{line}");
             }
             print_status(&t, me, &ctx, &[], format, header.as_deref());
             print_whereabouts(&s, &t, me);
@@ -547,17 +589,18 @@ impl<G: Game> Driver for Engine<G> {
         let mut narrative = Vec::new();
         let result = replay_narrated::<G>(s, &mut narrative);
         for line in &narrative {
-            println!("{line}");
+            say!("{line}");
         }
         result.map_err(|b| b.to_string())?;
-        println!("OK  {} entries  {}", s.log.len(), head_line(s));
+        say!("OK  {} entries  {}", s.log.len(), head_line(s));
         Ok(())
     }
 }
 
 fn prompt_line(prompt: &str) -> Result<String, String> {
-    print!("{prompt}");
-    io::stdout().flush().ok();
+    let mut stdout = io::stdout().lock();
+    out(write!(stdout, "{prompt}").and_then(|()| stdout.flush()));
+    drop(stdout);
     let mut buf = String::new();
     io::stdin()
         .read_line(&mut buf)

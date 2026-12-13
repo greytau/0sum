@@ -226,6 +226,7 @@ fn json(s: &Session) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::engine::new_session;
+    use crate::engine::testkit::NOW;
     use crate::farkle::ruleset::RuleSet;
     use crate::farkle::Farkle;
     use std::os::unix::fs::PermissionsExt;
@@ -254,7 +255,7 @@ mod tests {
 
     fn session() -> Session {
         let names = vec!["Alice".to_string(), "Bob".to_string()];
-        new_session::<Farkle>("TEST01", &RuleSet::kcd(), &names, [0; 16]).unwrap()
+        new_session::<Farkle>("TEST01", &RuleSet::kcd(), &names, [0; 16], NOW).unwrap()
     }
 
     fn mode(p: &Path) -> u32 {
